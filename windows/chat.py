@@ -1,6 +1,7 @@
 import base64
 import datetime
 import io
+import os
 import re
 import threading
 import time
@@ -31,11 +32,15 @@ def fmt_ts(dt):
 
 
 def preview(m):
+    if m.get("deleted"):
+        return "🚫 मैसेज हटाया गया"
     t = m["type"]
     if t == "image":
         return "📷 फ़ोटो"
     if t == "video":
         return "🎥 वीडियो"
+    if t == "voice":
+        return "🎤 वॉइस मैसेज"
     if t == "file":
         return "📎 " + (m["name"] or "फ़ाइल")
     return m["text"]
@@ -49,6 +54,44 @@ def fmt_size(n):
     return f"{n} B"
 
 
+def fmt_dur(ms):
+    s = int(ms / 1000)
+    return f"{s // 60}:{s % 60:02d}"
+
+
+def _to_wav(src):
+    """Android ke m4a voice ko WAV mein badalta hai (Windows ke player ke liye)."""
+    if str(src).lower().endswith(".wav"):
+        return str(src)
+    dst = str(src) + ".wav"
+    if os.path.exists(dst):
+        return dst
+    import wave
+
+    import av
+    import numpy as np
+
+    c = av.open(str(src))
+    res = av.AudioResampler(format="s16", layout="mono", rate=16000)
+    chunks = []
+    for fr in c.decode(audio=0):
+        for f in res.resample(fr):
+            chunks.append(f.to_ndarray().reshape(-1))
+    try:
+        for f in res.resample(None):
+            chunks.append(f.to_ndarray().reshape(-1))
+    except Exception:
+        pass
+    c.close()
+    data = np.concatenate(chunks).astype(np.int16) if chunks else np.zeros(1600, np.int16)
+    with wave.open(dst, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(data.tobytes())
+    return dst
+
+
 class Chat:
     """Android ऐप वाली चैट से जुड़ी चैट (Firebase Firestore, REST से)."""
 
@@ -56,6 +99,7 @@ class Chat:
         self.cfg = cfg
         self.lock = threading.RLock()
         self.msgs = {}
+        self.groups = {}
         self.thumbs = {}
         self._thumb_loading = set()
         self.uploads = {}
@@ -71,6 +115,7 @@ class Chat:
         self._first = True
         self.cursor = None
         self.notified = time.time()
+        self.playing_id = ""
         d = store.load_data()
         self.read = dict(d.get("read", {}))
         self.extra = list(d.get("peers", []))
@@ -87,6 +132,7 @@ class Chat:
             with self.lock:
                 self.msgs.clear()
                 self.thumbs.clear()
+                self.groups = {}
             self.fs = Firestore(pid, key)
             self._first = True
         if not self.running:
@@ -100,76 +146,9 @@ class Chat:
     def poll_now(self):
         self.wake.set()
 
-    # ---------- firestore helpers ----------
-    def _all_message_docs(self):
-        fs = self.fs
-        if fs is None:
-            return []
-        for attr in ("list_docs", "list_collection", "query", "get"):
-            fn = getattr(fs, attr, None)
-            if not callable(fn):
-                continue
-            try:
-                res = fn("messages")
-                if isinstance(res, dict):
-                    docs = res.get("documents") or res.get("items") or res.get("data") or []
-                    if isinstance(docs, list):
-                        return [d for d in docs if isinstance(d, dict)]
-                    out = []
-                    for k, v in res.items():
-                        if isinstance(v, dict):
-                            item = dict(v)
-                            item.setdefault("_id", str(k))
-                            out.append(item)
-                    if out:
-                        return out
-                elif isinstance(res, list):
-                    return [d for d in res if isinstance(d, dict)]
-            except Exception:
-                continue
-        return []
-
-    def _iter_messages_for(self, user_id, field):
-        fs = self.fs
-        if fs is None:
-            return []
-        fn = getattr(fs, "messages_for", None)
-        if callable(fn):
-            return fn(user_id, field) or []
-        return [
-            d for d in self._all_message_docs()
-            if str(d.get(field, "")) == str(user_id)
-        ]
-
-    def _iter_messages_since(self, since_str):
-        fs = self.fs
-        if fs is None:
-            return []
-        fn = getattr(fs, "messages_since", None)
-        if callable(fn):
-            return fn(since_str) or []
-        since_dt = parse_ts(since_str)
-        out = []
-        for d in self._all_message_docs():
-            dt = parse_ts(d.get("createdAt"))
-            if since_dt is None or dt is None or dt >= since_dt:
-                out.append(d)
-        out.sort(
-            key=lambda item: parse_ts(item.get("createdAt"))
-            or datetime.datetime.min.replace(tzinfo=UTC)
-        )
-        return out
-
-    @staticmethod
-    def _create_doc(fs, collection, payload):
-        for fn_name in ("create_call", "create", "add", "create_doc", "post"):
-            fn = getattr(fs, fn_name, None)
-            if callable(fn):
-                return fn(collection, payload)
-        raise AttributeError("'Firestore' object has no create method for documents")
-
     # ---------- polling ----------
     def _loop(self):
+        n = 0
         while self.running:
             try:
                 if self.fs is None:
@@ -180,17 +159,27 @@ class Chat:
                     self._first = False
                 else:
                     self._poll_once()
+                    n += 1
+                    if n % 6 == 0:
+                        self._refresh_window()
+                    if n % 10 == 0:
+                        self._load_groups()
                 self.error = ""
             except Exception as e:
                 self.error = str(e)
             self.wake.wait(2.0 if self.active_peer else 4.0)
             self.wake.clear()
 
-    def _add(self, d):
-        mid = str(d.get("_id") or d.get("id") or uuid.uuid4().hex)
+    def _relevant(self, d):
+        me = self.cfg["my_id"]
+        to = d.get("to", "")
+        return d.get("from") == me or to == me or (to.startswith("g:") and to[2:] in self.groups)
+
+    def _add(self, d, update=False, force=False):
+        mid = d["_id"]
+        if not force and not self._relevant(d):
+            return None
         with self.lock:
-            if mid in self.msgs:
-                return None
             dt = parse_ts(d.get("createdAt"))
             m = {
                 "id": mid,
@@ -204,21 +193,50 @@ class Chat:
                 "chunks": int(d.get("chunks") or 0),
                 "blobId": d.get("blobId", ""),
                 "fromName": d.get("fromName", ""),
+                "edited": bool(d.get("edited", False)),
+                "deleted": bool(d.get("deleted", False)),
+                "reply": d.get("reply", ""),
+                "dur": int(d.get("dur") or 0),
                 "ts": dt.timestamp() if dt else time.time(),
                 "dt": dt,
             }
+            old = self.msgs.get(mid)
+            if old is not None:
+                if update and (old["text"] != m["text"] or old["edited"] != m["edited"]
+                               or old["deleted"] != m["deleted"]):
+                    old.update(text=m["text"], edited=m["edited"], deleted=m["deleted"])
+                    self.version += 1
+                return None
+            if m["from"] != self.cfg["my_id"] and m["from"] in store.blocked():
+                return None
             self.msgs[mid] = m
             self.version += 1
             return m
 
+    def _load_groups(self):
+        me = self.cfg["my_id"]
+        docs = self.fs.groups_for(me)
+        new = {}
+        for g in docs:
+            new[g["_id"]] = {"id": g["_id"], "name": g.get("name") or "ग्रुप",
+                             "members": g.get("members") or []}
+        for gid in new:
+            if gid not in self.groups:
+                self.groups[gid] = new[gid]
+                for d in self.fs.messages_for("g:" + gid, "to"):
+                    self._add(d, force=True)
+        self.groups = new
+        self.version += 1
+
     def _load_all(self):
         me = self.cfg["my_id"]
         for field in ("to", "from"):
-            for d in self._iter_messages_for(me, field):
-                self._add(d)
+            for d in self.fs.messages_for(me, field):
+                self._add(d, force=True)
+        self._load_groups()
         with self.lock:
             dts = [m["dt"] for m in self.msgs.values() if m["dt"]]
-            incoming = [m["ts"] for m in self.msgs.values() if m["to"] == me]
+            incoming = [m["ts"] for m in self.msgs.values() if m["from"] != me]
         self.notified = max(incoming) if incoming else time.time()
         if dts:
             self.cursor = max(dts) - datetime.timedelta(seconds=5)
@@ -226,16 +244,13 @@ class Chat:
             self.cursor = datetime.datetime.now(UTC) - datetime.timedelta(hours=1)
 
     def _poll_once(self):
-        me = self.cfg["my_id"]
         for _ in range(10):
-            docs = self._iter_messages_since(fmt_ts(self.cursor))
+            docs = self.fs.messages_since(fmt_ts(self.cursor))
             last = None
             for d in docs:
                 dt = parse_ts(d.get("createdAt"))
                 if dt:
                     last = dt
-                if d.get("from") != me and d.get("to") != me:
-                    continue
                 m = self._add(d)
                 if m is not None:
                     self._on_new(m)
@@ -247,21 +262,27 @@ class Chat:
             if len(docs) < 200:
                 break
 
+    def _refresh_window(self):
+        """Pichle kuch ghanton ke messages dobara padhta hai taaki edit/delete dikh jaaye."""
+        since = datetime.datetime.now(UTC) - datetime.timedelta(hours=6)
+        for d in self.fs.messages_since(fmt_ts(since)):
+            self._add(d, update=True)
+
     def _on_new(self, m):
         me = self.cfg["my_id"]
-        if m["to"] != me or m["ts"] <= self.notified:
+        if m["from"] == me or m["ts"] <= self.notified or m["deleted"]:
             return
         self.notified = m["ts"]
         sounds.play("receive" if m["type"] == "text" else "attach_received")
-        if self.active_peer == m["from"]:
-            self.mark_read(m["from"])
-        else:
-            with self.lock:
-                self.events.append({
-                    "peer": m["from"],
-                    "title": m["fromName"] or m["from"],
-                    "text": preview(m),
-                })
+        group = m["to"].startswith("g:")
+        peer = m["to"] if group else m["from"]
+        if self.active_peer == peer:
+            self.mark_read(peer)
+            return
+        sender = store.contacts().get(m["from"]) or m["fromName"] or m["from"]
+        title = f"{self.title(peer)} • {sender}" if group else sender
+        with self.lock:
+            self.events.append({"peer": peer, "title": title, "text": preview(m)})
 
     def pop_events(self):
         with self.lock:
@@ -272,47 +293,74 @@ class Chat:
     # ---------- queries (UI) ----------
     def conversation(self, peer):
         me = self.cfg["my_id"]
+        hid = store.hidden()
         with self.lock:
-            return sorted(
-                (m for m in self.msgs.values()
-                 if (m["from"] == peer and m["to"] == me) or (m["from"] == me and m["to"] == peer)),
-                key=lambda m: m["ts"],
-            )
+            if peer.startswith("g:"):
+                res = [m for m in self.msgs.values() if m["to"] == peer and m["id"] not in hid]
+            else:
+                res = [m for m in self.msgs.values()
+                       if m["id"] not in hid and not m["to"].startswith("g:")
+                       and ((m["from"] == peer and m["to"] == me) or (m["from"] == me and m["to"] == peer))]
+        res.sort(key=lambda m: m["ts"])
+        return res
 
     def peers(self):
         me = self.cfg["my_id"]
         last = {}
         with self.lock:
             for m in self.msgs.values():
-                p = m["to"] if m["from"] == me else m["from"]
+                if m["to"].startswith("g:"):
+                    p = m["to"]
+                else:
+                    p = m["to"] if m["from"] == me else m["from"]
                 if p:
                     last[p] = max(last.get(p, 0), m["ts"])
+            for gid in self.groups:
+                last.setdefault("g:" + gid, 0)
         for p in self.extra:
             last.setdefault(p, 0)
-        return [p for p, _ in sorted(last.items(), key=lambda x: -x[1])]
+        hid = store.hidden()
+        pin = store.pinned()
+        res = [p for p in last if ("peer:" + p) not in hid]
+        res.sort(key=lambda p: (p in pin, last[p]), reverse=True)
+        return res
+
+    def title(self, peer):
+        if peer.startswith("g:"):
+            g = self.groups.get(peer[2:])
+            return g["name"] if g else "ग्रुप"
+        n = store.contacts().get(peer)
+        return n or self.peer_name(peer) or peer
 
     def peer_name(self, peer):
         with self.lock:
             c = [m for m in self.msgs.values() if m["from"] == peer and m["fromName"]]
         return max(c, key=lambda m: m["ts"])["fromName"] if c else ""
 
-    def unread(self, peer):
+    def members(self, peer):
+        g = self.groups.get(peer[2:]) if peer.startswith("g:") else None
+        return list(g["members"]) if g else []
+
+    def _theirs(self, peer):
         me = self.cfg["my_id"]
-        r = float(self.read.get(peer, 0))
         with self.lock:
-            return sum(1 for m in self.msgs.values() if m["from"] == peer and m["to"] == me and m["ts"] > r)
+            if peer.startswith("g:"):
+                return [m for m in self.msgs.values() if m["to"] == peer and m["from"] != me]
+            return [m for m in self.msgs.values() if m["from"] == peer and m["to"] == me]
+
+    def unread(self, peer):
+        r = float(self.read.get(peer, 0))
+        return sum(1 for m in self._theirs(peer) if m["ts"] > r and not m["deleted"])
 
     def mark_read(self, peer):
-        me = self.cfg["my_id"]
-        with self.lock:
-            ts = [m["ts"] for m in self.msgs.values() if m["from"] == peer and m["to"] == me]
+        ts = [m["ts"] for m in self._theirs(peer)]
         if ts and max(ts) > float(self.read.get(peer, 0)):
             self.read[peer] = max(ts)
             store.set_read(peer, max(ts))
             self.read_ver += 1
 
     def add_peer(self, peer):
-        if peer not in self.extra:
+        if not peer.startswith("g:") and peer not in self.extra:
             self.extra.append(peer)
             store.add_peer(peer)
             self.read_ver += 1
@@ -324,38 +372,123 @@ class Chat:
     def _base(self, peer, typ):
         return {"from": self.cfg["my_id"], "to": peer, "type": typ, "fromName": self.cfg["name"]}
 
-    def send_text(self, peer, text):
+    def _bg(self, fn):
+        def run():
+            try:
+                fn()
+            except Exception as e:
+                self.error = str(e)
+                sounds.play("error")
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def send_text(self, peer, text, reply=""):
         t = text.strip()
         if not t or self._conf is None:
             return
         sounds.play("send")
 
+        def go():
+            f = {**self._base(peer, "text"), "text": t}
+            if reply:
+                f["reply"] = reply
+            self._mk().create_call("messages", f)
+            self.wake.set()
+
+        self._bg(go)
+
+    def edit(self, m, new_text):
+        t = new_text.strip()
+        if not t or m["from"] != self.cfg["my_id"] or m["type"] != "text" or self._conf is None:
+            return
+        m["text"] = t
+        m["edited"] = True
+        self.version += 1
+        self._bg(lambda: self._mk().patch(f"messages/{m['id']}", {"text": t, "edited": True}))
+
+    def delete_all(self, m):
+        if m["from"] != self.cfg["my_id"] or self._conf is None:
+            return
+        m["deleted"] = True
+        m["text"] = ""
+        self.version += 1
+
+        def go():
+            fs = self._mk()
+            fs.patch(f"messages/{m['id']}", {"deleted": True, "text": "", "thumb": ""})
+            if m["blobId"]:
+                for i in range(m["chunks"]):
+                    try:
+                        fs.delete(f"blobs/{m['blobId']}_{i}")
+                    except Exception:
+                        pass
+
+        self._bg(go)
+
+    def delete_me(self, m):
+        store.hide(m["id"])
+        self.version += 1
+
+    # ---------- groups ----------
+    def create_group(self, name, members, done):
+        ids = []
+        for x in members + [self.cfg["my_id"]]:
+            x = x.strip()
+            if x and x not in ids:
+                ids.append(x)
+
+        def go():
+            gid = self._mk().create_call("groups", {
+                "name": name.strip(), "members": ids, "createdBy": self.cfg["my_id"]})
+            self.groups[gid] = {"id": gid, "name": name.strip(), "members": ids}
+            self.version += 1
+            done("g:" + gid)
+
         def run():
             try:
-                self._create_doc(self._mk(), "messages", {**self._base(peer, "text"), "text": t})
-                self.wake.set()
+                go()
             except Exception as e:
                 self.error = str(e)
                 sounds.play("error")
+                done(None)
 
         threading.Thread(target=run, daemon=True).start()
 
+    def add_member(self, peer, pid):
+        gid = peer[2:]
+        g = self.groups.get(gid)
+        if g and pid not in g["members"]:
+            g["members"].append(pid)
+            self.version += 1
+        self._bg(lambda: self._mk().array_change(f"groups/{gid}", "members", pid, True))
+
+    def leave_group(self, peer):
+        gid = peer[2:]
+        self._bg(lambda: self._mk().array_change(f"groups/{gid}", "members", self.cfg["my_id"], False))
+        store.hide("peer:" + peer)
+        self.groups.pop(gid, None)
+        self.version += 1
+
+    # ---------- attachments ----------
     def send_path(self, peer, path, kind):
         if self._conf is None:
             return
+        self._bg(lambda: self._send_path(peer, path, kind))
 
-        def run():
-            try:
-                self._send_path(peer, path, kind)
-            except Exception as e:
-                self.error = str(e)
-                sounds.play("error")
+    def send_voice(self, peer, path, dur):
+        if self._conf is None:
+            return
 
-        threading.Thread(target=run, daemon=True).start()
+        def go():
+            with open(path, "rb") as f:
+                data = f.read()
+            if len(data) > MAX_BYTES:
+                raise RuntimeError("वॉइस मैसेज बहुत बड़ा है")
+            self._upload(peer, "voice", os.path.basename(path), "audio/wav", data, "", dur)
+
+        self._bg(go)
 
     def _send_path(self, peer, path, kind):
-        import os
-
         name = os.path.basename(path)
         thumb = ""
         mime = "application/octet-stream"
@@ -384,7 +517,9 @@ class Chat:
                 mime = "video/mp4"
         if len(data) > MAX_BYTES:
             raise RuntimeError("फ़ाइल 8 MB से बड़ी है, नहीं भेज सकते")
+        self._upload(peer, kind, name, mime, data, thumb, 0)
 
+    def _upload(self, peer, typ, name, mime, data, thumb, dur):
         fs = self._mk()
         blob = uuid.uuid4().hex[:20]
         b64 = base64.b64encode(data).decode()
@@ -394,15 +529,11 @@ class Chat:
             for i, p in enumerate(parts):
                 fs.patch(f"blobs/{blob}_{i}", {"d": p})
                 self.uploads[blob]["percent"] = (i + 1) * 100 // len(parts)
-            self._create_doc(fs, "messages", {
-                **self._base(peer, kind),
-                "name": name,
-                "mime": mime,
-                "size": len(data),
-                "chunks": len(parts),
-                "blobId": blob,
-                "thumb": thumb,
-            })
+            f = {**self._base(peer, typ), "name": name, "mime": mime, "size": len(data),
+                 "chunks": len(parts), "blobId": blob, "thumb": thumb}
+            if dur:
+                f["dur"] = int(dur)
+            fs.create_call("messages", f)
             sounds.play("attach_sent")
             self.wake.set()
         finally:
@@ -426,7 +557,7 @@ class Chat:
             pass
         return ""
 
-    # ---------- download ----------
+    # ---------- download / play ----------
     def thumb(self, m):
         mid = m["id"]
         if mid in self.thumbs:
@@ -464,4 +595,32 @@ class Chat:
             except Exception:
                 pass
             raise
-        return fV
+        return f
+
+    def play_voice(self, m):
+        """वॉइस मैसेज चलाओ / रोको (दोबारा दबाने पर रुकता है)."""
+        try:
+            import winsound
+        except ImportError:
+            return
+        if self.playing_id == m["id"]:
+            winsound.PlaySound(None, winsound.SND_PURGE)
+            self.playing_id = ""
+            self.version += 1
+            return
+
+        def run():
+            try:
+                path = _to_wav(self.fetch_file(m))
+                self.playing_id = m["id"]
+                self.version += 1
+                winsound.PlaySound(path, winsound.SND_FILENAME)  # khatam hone tak ruka rahega
+            except Exception as e:
+                self.error = str(e)
+                sounds.play("error")
+            finally:
+                if self.playing_id == m["id"]:
+                    self.playing_id = ""
+                self.version += 1
+
+        threading.Thread(target=run, daemon=True).start()
