@@ -1,8 +1,10 @@
+import hashlib
 import json
 import os
 import random
 import threading
 import time
+import uuid
 from pathlib import Path
 
 APP_DIR = Path(os.environ.get("APPDATA") or Path.home()) / "AICallGuard"
@@ -14,6 +16,7 @@ CFG_PATH = APP_DIR / "config.json"
 DATA_PATH = APP_DIR / "data.json"
 
 _lock = threading.RLock()
+_data = None
 
 DEFAULT_CFG = {
     "project_id": "",
@@ -25,50 +28,38 @@ DEFAULT_CFG = {
     "trusted": "",
     "voice": "hi-IN-SwaraNeural",
     "sounds": True,
+    "listen": False,
+    "lock_salt": "",
+    "lock_hash": "",
+}
+
+DEFAULT_DATA = {
+    "history": [], "notes": [], "read": {}, "peers": [],
+    "contacts": {}, "blocked": [], "pinned": [], "hidden": [],
 }
 
 
 def _read(path, default):
     try:
         with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if data is not None else default
+            return json.load(f)
     except Exception:
         return default
 
 
 def _write(path, obj):
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp_path, "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8") as f:
         json.dump(obj, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, path)
 
 
-def _load_data_unlocked():
-    d = _read(DATA_PATH, {})
-    if not isinstance(d, dict):
-        d = {}
-    if not isinstance(d.get("history"), list):
-        d["history"] = []
-    if not isinstance(d.get("notes"), list):
-        d["notes"] = []
-    if not isinstance(d.get("read"), dict):
-        d["read"] = {}
-    if not isinstance(d.get("peers"), list):
-        d["peers"] = []
-    return d
-
-
+# ---------------- config ----------------
 def load_cfg():
-    with _lock:
-        cfg = dict(DEFAULT_CFG)
-        loaded = _read(CFG_PATH, {})
-        if isinstance(loaded, dict):
-            cfg.update(loaded)
-        if not str(cfg.get("my_id") or "").strip():
-            cfg["my_id"] = str(random.randint(10000000, 99999999))
-            _write(CFG_PATH, cfg)
-        return cfg
+    cfg = dict(DEFAULT_CFG)
+    cfg.update(_read(CFG_PATH, {}))
+    if not cfg["my_id"]:
+        cfg["my_id"] = str(random.randint(10000000, 99999999))
+        _write(CFG_PATH, cfg)
+    return cfg
 
 
 def save_cfg(cfg):
@@ -76,59 +67,149 @@ def save_cfg(cfg):
         _write(CFG_PATH, cfg)
 
 
+def _hash(salt, pin):
+    return hashlib.sha256((salt + pin).encode()).hexdigest()
+
+
+def set_pin(cfg, pin):
+    salt = uuid.uuid4().hex
+    cfg["lock_salt"] = salt
+    cfg["lock_hash"] = _hash(salt, pin)
+    save_cfg(cfg)
+
+
+def clear_pin(cfg):
+    cfg["lock_salt"] = ""
+    cfg["lock_hash"] = ""
+    save_cfg(cfg)
+
+
+def has_pin(cfg):
+    return bool(cfg.get("lock_hash"))
+
+
+def check_pin(cfg, pin):
+    return has_pin(cfg) and _hash(cfg.get("lock_salt", ""), pin) == cfg["lock_hash"]
+
+
+# ---------------- data ----------------
+def _ensure():
+    global _data
+    if _data is None:
+        d = _read(DATA_PATH, {})
+        for k, v in DEFAULT_DATA.items():
+            d.setdefault(k, json.loads(json.dumps(v)))
+        _data = d
+    return _data
+
+
+def _save():
+    _write(DATA_PATH, _data)
+
+
 def load_data():
     with _lock:
-        return _load_data_unlocked()
-
-
-def _save_data(d):
-    with _lock:
-        _write(DATA_PATH, d)
+        return _ensure()
 
 
 def add_history(line):
     with _lock:
-        d = _load_data_unlocked()
-        d["history"].insert(0, line)
+        d = _ensure()
+        d["history"].insert(0, line.replace("\n", " "))
         d["history"] = d["history"][:50]
-        _save_data(d)
+        _save()
 
 
 def add_note(text):
     with _lock:
-        d = _load_data_unlocked()
+        d = _ensure()
         d["notes"].insert(0, text)
         d["notes"] = d["notes"][:100]
-        _save_data(d)
+        _save()
 
 
 def delete_first_note():
     with _lock:
-        d = _load_data_unlocked()
+        d = _ensure()
         if d["notes"]:
             d["notes"].pop(0)
-            _save_data(d)
+            _save()
 
 
 def set_read(peer, ts):
-    p = str(peer or "").strip()
-    if not p:
-        return
     with _lock:
-        d = _load_data_unlocked()
-        d["read"][p] = ts
-        _save_data(d)
+        _ensure()["read"][peer] = ts
+        _save()
 
 
 def add_peer(peer):
-    p = str(peer or "").strip()
-    if not p:
-        return
     with _lock:
-        d = _load_data_unlocked()
-        if p not in d["peers"]:
-            d["peers"].append(p)
-            _save_data(d)
+        d = _ensure()
+        if peer not in d["peers"]:
+            d["peers"].append(peer)
+            _save()
+
+
+def contacts():
+    with _lock:
+        return dict(_ensure()["contacts"])
+
+
+def set_contact(pid, name):
+    with _lock:
+        d = _ensure()
+        if name.strip():
+            d["contacts"][pid] = name.strip()
+        else:
+            d["contacts"].pop(pid, None)
+        _save()
+
+
+def blocked():
+    with _lock:
+        return set(_ensure()["blocked"])
+
+
+def set_blocked(pid, on):
+    with _lock:
+        d = _ensure()
+        s = set(d["blocked"])
+        if on:
+            s.add(pid)
+        else:
+            s.discard(pid)
+        d["blocked"] = sorted(s)
+        _save()
+
+
+def pinned():
+    with _lock:
+        return set(_ensure()["pinned"])
+
+
+def toggle_pin(peer):
+    with _lock:
+        d = _ensure()
+        s = set(d["pinned"])
+        if peer in s:
+            s.discard(peer)
+        else:
+            s.add(peer)
+        d["pinned"] = sorted(s)
+        _save()
+
+
+def hidden():
+    with _lock:
+        return set(_ensure()["hidden"])
+
+
+def hide(key):
+    with _lock:
+        d = _ensure()
+        if key not in d["hidden"]:
+            d["hidden"].append(key)
+            _save()
 
 
 def model_ready():
