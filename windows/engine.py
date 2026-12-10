@@ -53,6 +53,8 @@ class Engine:
         self.connected = False
         self.was_ai = False
         self.recorded = False
+        self.unlocked = False
+        self.heard = []
         self.agent = None
         self.mic = None
         self.speaker = None
@@ -62,6 +64,8 @@ class Engine:
         self.seen = set()
         self._listen_task = None
         self._finishing = False
+        self.events = []
+        self._ev_lock = threading.Lock()
 
     def _run(self):
         asyncio.set_event_loop(self.loop)
@@ -75,6 +79,16 @@ class Engine:
     def log(self, s):
         self.st.log.insert(0, s)
         del self.st.log[60:]
+        if s.startswith("👤 ") and self.st.phase != "idle":
+            t = s[2:].split("   (अंक")[0].strip()
+            if t:
+                self.heard.append(t)
+
+    def pop_events(self):
+        with self._ev_lock:
+            ev = self.events
+            self.events = []
+        return ev
 
     def _submit(self, coro):
         return asyncio.run_coroutine_threadsafe(coro, self.loop)
@@ -115,6 +129,8 @@ class Engine:
         self.connected = False
         self.was_ai = False
         self.recorded = False
+        self.unlocked = False
+        self.heard = []
         self.ringback_on = False
         s.peer_id = ""
         s.peer_name = ""
@@ -135,7 +151,7 @@ class Engine:
         self.st.listening = on
         if on:
             if not self.fs:
-                self.log("⚠️ पहले 'सेटअप' में Firebase Project ID डालिए")
+                self.log("⚠️ पहले 'सेटिंग' में Firebase Project ID डालिए")
                 self.st.listening = False
                 return
             self._submit(self._start_listen())
@@ -204,11 +220,12 @@ class Engine:
                 if not err_logged:
                     self.log(f"⚠️ Firebase: {e}")
                     err_logged = True
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(2)
 
     async def _on_incoming(self, cid, d):
         s = self.st
-        if s.phase != "idle":
+        frm = d.get("from", "?")
+        if s.phase != "idle" or frm in store.blocked():
             try:
                 await self._x(self.fs.patch, f"calls/{cid}", {"status": "busy"})
             except Exception:
@@ -217,7 +234,9 @@ class Engine:
         created = d.get("createdAt")
         if created:
             try:
-                t = datetime.datetime.fromisoformat(str(created).replace("Z", "+00:00"))
+                import re
+
+                t = datetime.datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", str(created)).replace("Z", "+00:00"))
                 if (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds() > 60:
                     return
             except Exception:
@@ -229,8 +248,8 @@ class Engine:
         self.is_caller = False
         self.call_id = cid
         self.offer_sdp = offer
-        s.peer_id = d.get("from", "?")
-        s.peer_name = d.get("fromName", "")
+        s.peer_id = frm
+        s.peer_name = store.contacts().get(frm) or d.get("fromName", "")
         s.phase = "incoming"
         self._spawn(self._signal_loop(cid))
         self._spawn(self._timeout(45, "कॉल छूट गई"))
@@ -245,6 +264,12 @@ class Engine:
         await asyncio.sleep(sec)
         if self.st.phase in ("outgoing", "incoming", "connecting"):
             await self._hangup(msg)
+
+    async def _ring_hint(self, cid):
+        await asyncio.sleep(8)
+        if self.st.phase == "outgoing" and self.call_id == cid:
+            self.st.info = ("कॉल सर्वर तक पहुँच गई, पर अभी उठी नहीं. सामने वाले फ़ोन में ऐप चालू हो और "
+                            "\"इंटरनेट से कॉल रिसीव करना\" ON हो, और ID सही हो.")
 
     async def _ring_local(self):
         while self.st.ringing and self.st.phase in ("incoming", "active"):
@@ -307,19 +332,25 @@ class Engine:
 
     async def _dial(self, to):
         s = self.st
+        to = "".join(ch for ch in str(to) if ch.isdigit())
         if s.phase != "idle":
             self.log("⚠️ पहले से एक कॉल चल रही है")
             return
         if not self.fs:
-            self.log("⚠️ पहले 'सेटअप' में Firebase Project ID डालिए")
+            self.log("⚠️ पहले 'सेटिंग' में Firebase Project ID डालिए")
+            s.last_msg = "पहले सेटिंग में Firebase Project ID डालिए"
+            return
+        if len(to) < 4:
+            s.last_msg = "सही ID डालिए"
             return
         if to == self.cfg["my_id"]:
-            self.log("⚠️ आप अपने आप को कॉल नहीं कर सकते")
+            s.last_msg = "आप अपने आप को कॉल नहीं कर सकते"
             return
         self._reset()
         self.is_caller = True
         s.phase = "outgoing"
         s.peer_id = to
+        s.peer_name = store.contacts().get(to, "")
         try:
             pc = self._new_pc()
             a = pc.createDataChannel("audio", ordered=False, maxRetransmits=0)
@@ -334,11 +365,12 @@ class Engine:
                 "to": to,
                 "status": "ringing",
                 "offer": {"type": "offer", "sdp": pc.localDescription.sdp},
-                "createdAt": datetime.datetime.now(datetime.timezone.utc),
             }
-            self.call_id = await self._x(self.fs.create, "calls", fields)
+            self.call_id = await self._x(self.fs.create_call, "calls", fields)
+            self.log(f"📤 कॉल भेजी (ID {to}) — जवाब का इंतज़ार")
             self._spawn(self._signal_loop(self.call_id))
             self._spawn(self._timeout(50, "कोई जवाब नहीं"))
+            self._spawn(self._ring_hint(self.call_id))
         except Exception as e:
             await self._finish(f"त्रुटि: {e}")
 
@@ -398,6 +430,7 @@ class Engine:
                                 RTCSessionDescription(sdp=ans["sdp"], type="answer")
                             )
                             self.remote_set = True
+                            self.st.info = ""
                             if self.st.phase == "outgoing":
                                 self.st.phase = "connecting"
                 if self.remote_set and self.pc is not None:
@@ -411,7 +444,8 @@ class Engine:
                 raise
             except Exception as e:
                 self.log(f"⚠️ {e}")
-            await asyncio.sleep(1.0 if self.st.phase != "active" else 3.0)
+            ph = self.st.phase
+            await asyncio.sleep(0.5 if ph in ("outgoing", "connecting") else (1.0 if ph == "incoming" else 3.0))
 
     async def _add_candidate(self, c):
         try:
@@ -528,6 +562,7 @@ class Engine:
         s = self.st
         if s.phase != "active":
             return
+        self.unlocked = True
         s.owner_ringing = True
         s.ringing = True
         self._send_ctl("STATE:CONNECTING")
@@ -597,6 +632,18 @@ class Engine:
             rec = " • 🔴" if self.recorded else ""
             when = store.now_str()
             store.add_history(f"{arrow} {self.label()} • {when} • {dur}s{tag}{rec}")
+
+            if (not self.is_caller) and self.was_ai and (self.heard or self.unlocked):
+                said = " • ".join(self.heard)[:300]
+                result = "✅ सही कोड बोला, आपसे बात कराई" if self.unlocked else "❌ सही कोड नहीं बोला"
+                store.add_history(f"🤖 AI सार • {self.label()} • {result}"
+                                  + (f" • \"{said[:60]}\"" if said else ""))
+                with self._ev_lock:
+                    self.events.append({
+                        "peer": "", "title": f"AI कॉल: {self.label()}",
+                        "text": (f"\"{said}\"\n" if said else "") + result,
+                    })
+
             note = s.note.strip()
             if note:
                 store.add_note(f"{self.label()} • {when}\n{note}")
